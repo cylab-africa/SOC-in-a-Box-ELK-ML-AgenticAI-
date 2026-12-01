@@ -1,0 +1,154 @@
+# vapt-throttled.yml
+# Throttling layer in front of vapt.yml (the scanner).
+# Repos call THIS file; it decides whether a scan is due, then calls vapt.yml.
+#   - workflow_dispatch (manual)            -> always scans
+#   - push / pull_request / anything else   -> scans only if the last scan is
+#                                              at least `min-days-between-scans` old
+# A scan "counts" only if it produced the vapt-report artifact
+name: VAPT (throttled)
+
+on:
+  workflow_call:
+    inputs:
+      min-days-between-scans:
+        description: "Minimum days between automatic (push/PR) scans. '0' disables the throttle. Manual runs always scan"
+        type: string
+        default: '14'
+      codeql-languages:
+        description: 'CodeQL languages as a quoted list string, e.g. "javascript","python"'
+        type: string
+        default: '"javascript"'
+      run-trivy-image:
+        description: 'Build & scan a Docker image with Trivy'
+        type: string
+        default: 'false'
+      dockerfile-path:
+        description: 'Path to Dockerfile if run-trivy-image is true'
+        type: string
+        default: 'Dockerfile'
+      docker-context:
+        description: 'Docker build context directory (relative to repo root). Set to the Dockerfile folder if it COPYs files relative to itself, e.g. fhir-bridge/apps/server'
+        type: string
+        default: '.'
+      docker-build-args:
+        description: 'Newline-separated KEY=VALUE build args the Dockerfile needs to build (dummy values are fine — this build is only for scanning, not deployment)'
+        type: string
+        default: ''
+      run-hadolint:
+        description: 'Lint the Dockerfile with hadolint (static, needs no build). Leave empty to follow run-trivy-image; set ''true'' to lint even when the image cannot be built'
+        type: string
+        default: ''
+      run-k8s-scans:
+        description: 'Run Checkov + Kubescape + kube-score against K8s manifests / Helm charts'
+        type: string
+        default: 'false'
+      k8s-manifests-path:
+        description: 'Path to K8s manifests/Helm charts (only used if run-k8s-scans is true) — can be a single .yaml file or a directory containing Helm charts'
+        type: string
+        default: 'k8s'
+      run-codeql:
+        description: 'Run CodeQL (disable for non-application repos, e.g. Helm/manifest-only repos)'
+        type: string
+        default: 'true'
+      run-semgrep:
+        description: 'Run Semgrep (disable for non-application repos)'
+        type: string
+        default: 'true'
+      run-dependency-audit:
+        description: 'Run OSV-Scanner dependency CVE check (disable for non-application repos)'
+        type: string
+        default: 'true'
+      fail-on-critical:
+        description: 'Fail the workflow if critical findings exist in Trivy/OSV-Scanner (off by default — report only)'
+        type: string
+        default: 'false'
+    secrets:
+      CLAUDE_API_KEY:
+        required: false
+
+permissions:
+  contents: read
+  actions: read
+  # Needed so the nested vapt.yml's consolidated-report job can be granted
+  # pull-requests: write to post/update the findings PR comment — a reusable
+  # workflow's job permissions can never exceed what every caller above it
+  # in the chain granted, so this has to be propagated at each level,
+  # including in the repos that call this workflow (see README/CHANGES.md).
+  pull-requests: write
+
+jobs:
+  gate:
+    name: Throttle check
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.check.outputs.run }}
+    steps:
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+          MIN_DAYS: ${{ inputs.min-days-between-scans }}
+        run: |
+          [[ "$MIN_DAYS" =~ ^[0-9]+$ ]] || MIN_DAYS=14
+
+          if [ "$EVENT" = "workflow_dispatch" ] || [ "$MIN_DAYS" = "0" ]; then
+            echo "Manual run or throttle disabled: scanning"
+            echo "run=true" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+
+          # A scan that really ran leaves a 'vapt-report' artifact in this repo
+          last=$(gh api "repos/$REPO/actions/artifacts?name=vapt-report&per_page=30" \
+            --jq '[.artifacts[] | select(.expired == false)] | sort_by(.created_at) | .[-1].created_at // empty')
+
+          if [ -z "$last" ]; then
+            echo "No previous scan found: scanning"
+            echo "run=true" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+
+          age=$(( ( $(date +%s) - $(date -d "$last" +%s) ) / 86400 ))
+          echo "Last scan: $last (${age} days ago); minimum gap: ${MIN_DAYS} days"
+
+          if [ "$age" -ge "$MIN_DAYS" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            next=$(date -u -d "$last + ${MIN_DAYS} days" +%Y-%m-%d)
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            {
+              echo "### VAPT scan skipped (throttled)"
+              echo "Last scan: \`$last\` (${age} days ago). Minimum gap is ${MIN_DAYS} days, so the next automatic scan is due on or after **$next**. Run the workflow manually to scan now."
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  scan:
+    name: VAPT scan (full)
+    needs: gate
+    if: needs.gate.outputs.run == 'true'
+    uses: ./.github/workflows/vapt-core.yml
+    secrets: inherit
+    with:
+      codeql-languages: ${{ inputs.codeql-languages }}
+      run-trivy-image: ${{ inputs.run-trivy-image }}
+      dockerfile-path: ${{ inputs.dockerfile-path }}
+      docker-context: ${{ inputs.docker-context }}
+      docker-build-args: ${{ inputs.docker-build-args }}
+      run-hadolint: ${{ inputs.run-hadolint }}
+      run-k8s-scans: ${{ inputs.run-k8s-scans }}
+      k8s-manifests-path: ${{ inputs.k8s-manifests-path }}
+      run-codeql: ${{ inputs.run-codeql }}
+      run-semgrep: ${{ inputs.run-semgrep }}
+      run-dependency-audit: ${{ inputs.run-dependency-audit }}
+      fail-on-critical: ${{ inputs.fail-on-critical }}
+      secrets-only: 'false'
+
+  secrets-only-scan:
+    name: VAPT scan (secrets only — throttle skipped the full scan this run)
+    needs: gate
+    if: needs.gate.outputs.run == 'false'
+    uses: ./.github/workflows/vapt-core.yml
+    secrets: inherit
+    with:
+      # Leaked credentials are cheap to check for and too high-stakes to only
+      # catch once every `min-days-between-scans`, so gitleaks/trufflehog/SBOM
+      # still run on every push/PR even when the heavier scan is throttled.
+      secrets-only: 'true'
